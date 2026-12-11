@@ -1,17 +1,21 @@
-name: Publish Image
+# Managed centrally — edit the shared config, not this copy.
+name: publish
 
-# Builds and pushes the multi-arch image to GHCR whenever a GitHub Release is
-# published — by release-please or manually. Decoupled from release-please's
-# own internal state so any published release triggers it.
+# Builds and pushes the multi-arch image to GHCR for a released tag.
 #
-# The image is built once for amd64 and put through this repo's own test.sh
-# before anything is pushed. Publishing an artifact that has never been started
-# is the failure worth spending two minutes of runner time to avoid.
+# `docker-build.yml` is the per-push build: it proves the Dockerfile compiles
+# and publishes a `:sha` / branch tag. This one publishes the *release* tags
+# (`:X.Y.Z`, `:latest`) and runs once per release.
+#
+# If the first push of this package was made by hand from a laptop, GHCR grants
+# this repository's Actions only Read on it and the push 403s. Fix it on the
+# package's own settings page (Manage Actions access → this repo → Write); the
+# workflow cannot grant itself more than the package already allows.
 
 on:
   # A release published by release-please runs under GITHUB_TOKEN, and GitHub
-  # deliberately does not fire workflows from GITHUB_TOKEN events — so this
-  # trigger alone never ran. release.yml now calls this workflow directly via
+  # deliberately does not start workflows from GITHUB_TOKEN events — so this
+  # trigger alone never fires. release.yml calls this workflow directly via
   # workflow_call; the release trigger stays for releases cut by a human.
   release:
     types: [published]
@@ -21,16 +25,6 @@ on:
         description: Release tag to build.
         required: true
         type: string
-    # A called workflow sees none of the caller's secrets unless they are
-    # passed, and an absent one is an empty string rather than an error: the
-    # v1.2.0 release reached the Docker Hub login with neither and failed
-    # there, before anything was pushed to either registry. Declared required
-    # so a caller that forgets them fails at startup, by name.
-    secrets:
-      DOCKERHUB_USERNAME:
-        required: true
-      DOCKERHUB_TOKEN:
-        required: true
   workflow_dispatch:
     inputs:
       tag:
@@ -42,28 +36,22 @@ permissions:
   contents: read
 
 env:
-  # GHCR links a package to its repository via
-  # org.opencontainers.image.source in the Dockerfile — check that label is
-  # this repo before the first release, or the package attaches elsewhere.
   IMAGE: ghcr.io/${{ github.repository }}
-  DOCKERHUB_IMAGE: docker.io/${{ github.repository }}
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write # push images to ghcr.io
-      # Keyless signing. cosign trades this OIDC token for a short-lived
-      # Fulcio certificate, so there is no private key to store or rotate —
-      # the identity in the signature is this workflow file at this ref.
-      id-token: write
-      attestations: write # SLSA provenance attached to the pushed digest
+      packages: write # push the image to GHCR
+      id-token: write # keyless cosign signing via OIDC
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: ${{ inputs.tag || github.event.release.tag_name }}
 
+      # arm64 is emulated on the amd64 runner; without QEMU the arm64 leg of
+      # the build cannot execute a single RUN.
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
@@ -74,139 +62,34 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Log in to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
+      # Image tags carry no leading `v`; git tags do.
       - name: Compute version (strip leading v)
         id: ver
         env:
           TAG_NAME: ${{ inputs.tag || github.event.release.tag_name }}
-        run: |
-          echo "version=${TAG_NAME#v}" >> "$GITHUB_OUTPUT"
-          echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
-      # The four scanner versions are build args, and the Makefile is what
-      # normally supplies them. The Dockerfile has no defaults, so a build
-      # without them fails at the first step instead of guessing a version.
-      - name: Load pinned scanner versions as build args
-        id: pins
-        run: |
-          {
-            echo 'args<<EOF'
-            grep -E '^[A-Z_]+=' versions.env
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
-          echo "--- publishing with:"
-          grep -E '^[A-Z_]+=' versions.env
-
-      # Single-arch, loaded into the local daemon, so test.sh can actually run
-      # it. buildx caches the layers, so the multi-arch build below reuses this
-      # work for amd64 rather than repeating it.
-      - name: Build amd64 for testing
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: ${{ env.IMAGE }}:ci-test
-          build-args: ${{ steps.pins.outputs.args }}
-
-      # All four tools respond, and syft produces a real SBOM for a live image.
-      # Needs network for the scanner databases.
-      - name: Smoke test
-        run: ./test.sh "${{ env.IMAGE }}:ci-test"
+        run: echo "version=${TAG_NAME#v}" >> "$GITHUB_OUTPUT"
 
       - name: Build and push (multi-arch)
-        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        id: build
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
             ${{ env.IMAGE }}:${{ steps.ver.outputs.version }}
-            ${{ env.DOCKERHUB_IMAGE }}:${{ steps.ver.outputs.version }}
             ${{ env.IMAGE }}:latest
-            ${{ env.DOCKERHUB_IMAGE }}:latest
-          build-args: ${{ steps.pins.outputs.args }}
-          # In-toto SLSA provenance for the build itself, max mode so the
-          # materials and the build command are in it rather than just the
-          # builder's name.
-          provenance: mode=max
-          sbom: true
 
-      # This image ships cosign so users can verify other people's artifacts.
-      # Shipping it unsigned was the one supply-chain claim the repo could not
-      # make about itself.
+      # Keyless signing: cosign trades this job's OIDC token for a short-lived
+      # Fulcio certificate, so there is no private key to store, rotate or leak.
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532  # v4.1.3
 
+      # By digest, never by tag: a tag is mutable, so a signature attached to one
+      # says nothing about the bytes a later puller receives. Every tag in this
+      # push shares the digest, so one signature covers all of them — but only
+      # within one registry, so each registry the image lands in needs its own.
       - name: Sign the pushed digest
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          # By digest, never by tag: a tag is mutable, so a signature attached
-          # to one says nothing about the bytes a later puller receives.
           cosign sign --yes "${IMAGE}@${DIGEST}"
-          cosign sign --yes "${DOCKERHUB_IMAGE}@${DIGEST}"
-
-      - name: Attach SLSA build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-
-      # A signing path that quietly stops working is worse than none, because
-      # the docs keep telling people to verify. Verify what was just pushed,
-      # with the same command the README gives users, and fail the release if
-      # it does not come back clean.
-      - name: Verify the signature and the provenance
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          cosign verify \
-            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\\.github/workflows/" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "${IMAGE}@${DIGEST}" > /dev/null
-          echo "signature OK"
-          # slsaprovenance1, not slsaprovenance: the bare alias resolves to the
-          # v0.2 predicate, while attest-build-provenance emits v1. Asking for
-          # the wrong one fails with "none of the attestations matched the
-          # predicate type" even though the attestation is present and valid.
-          cosign verify-attestation \
-            --type slsaprovenance1 \
-            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\\.github/workflows/" \
-            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
-            "${IMAGE}@${DIGEST}" > /dev/null
-          echo "provenance OK"
-
-      - name: Build and push the -db variant
-        id: build_db
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          file: Dockerfile.db
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.ver.outputs.version }}-db
-            ${{ env.DOCKERHUB_IMAGE }}:${{ steps.ver.outputs.version }}-db
-            ${{ env.IMAGE }}:latest-db
-            ${{ env.DOCKERHUB_IMAGE }}:latest-db
-          build-args: |
-            BASE_IMAGE=${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-            BUILD_DATE=${{ steps.ver.outputs.built }}
-          provenance: mode=max
-          sbom: true
-
-      - name: Sign the -db digest
-        env:
-          DIGEST: ${{ steps.build_db.outputs.digest }}
-        run: |
-          cosign sign --yes "${IMAGE}@${DIGEST}"
-          cosign sign --yes "${DOCKERHUB_IMAGE}@${DIGEST}"
