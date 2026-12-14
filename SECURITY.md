@@ -7,7 +7,7 @@
 | latest   | ✅        |
 | < latest | ❌        |
 
-Only the latest release of `fabiocicerchia-security-scanner-toolbox` receives security fixes.
+Only the latest release of `security-scanner-toolbox` receives security fixes.
 
 ## Reporting a vulnerability
 
