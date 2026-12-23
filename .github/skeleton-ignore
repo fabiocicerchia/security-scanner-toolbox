@@ -1,0 +1,6 @@
+# Files repo-skeleton's sync leaves alone in this repo: check-drift.sh neither
+# reports nor writes them. Each entry stops getting fleet fixes, so each says why.
+# Remove a line once the skeleton can express what the file does here.
+
+.github/workflows/publish.yml       # scanner versions from versions.env as build args; smoke test before push
+.github/workflows/docker-build.yml  # the build needs the versions.env build args
