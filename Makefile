@@ -49,7 +49,8 @@ install: ## Install the tools and their man pages (DESTDIR/PREFIX honoured)
 	@echo "installed scan-image verify-download into $(DESTDIR)$(PREFIX)/bin"
 
 uninstall: ## Remove what `make install` put down
-	rm -f "$(DESTDIR)$(PREFIX)/bin/scan-image" "$(DESTDIR)$(PREFIX)/share/man/man1/scan-image.1" "$(DESTDIR)$(PREFIX)/bin/verify-download" "$(DESTDIR)$(PREFIX)/share/man/man1/verify-download.1"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/scan-image" "$(DESTDIR)$(PREFIX)/share/man/man1/scan-image.1" \
+		"$(DESTDIR)$(PREFIX)/bin/verify-download" "$(DESTDIR)$(PREFIX)/share/man/man1/verify-download.1"
 
 run: build ## Run the image (ARGS is the command, default `scan-image --help`)
 	docker run --rm $(IMAGE):$(VERSION) '$(ARGS)'
